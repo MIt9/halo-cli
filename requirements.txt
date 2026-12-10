@@ -1,0 +1,2 @@
+paramiko>=3.0
+pydeco @ https://github.com/mthsg/pydeco/archive/1e187b68befbc0dfc8f30b19fa5e229cc91388f9.tar.gz
