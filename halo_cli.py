@@ -10,13 +10,19 @@ import getpass
 import json
 import os
 import pathlib
+import re
+import subprocess
 import sys
 import tempfile
 
+import paramiko
 from pydeco import DecoError, DecoTransport
+from pydeco.opcodes import READ, WRITE
 
+VERSION = "0.2.0"  # must match the release tag, CI checks it
 ROOT = pathlib.Path(__file__).parent
 HOST = os.environ.get("HALO_HOST", "192.168.68.1")
+INSTALLER = "https://raw.githubusercontent.com/MIt9/halo-cli/main/install.sh"
 CREDENTIALS = pathlib.Path.home() / ".config" / "halo-cli.json"
 SECRET = ("password", "psk", "token", "secret", "key")
 SHORTCUTS = {
@@ -29,6 +35,103 @@ SHORTCUTS = {
     "bandwidth": "bandwidth_get",
     "reboot-schedule": "reboot_schedule_get",
 }
+
+
+# First match wins, so the narrow groups come before the broad ones.
+GROUPS = [
+    ("Parental controls", r"parent|owner|family|bed_?time|insight|time_limit|website|app_block"),
+    ("Security", r"avira|homeshield|security|antivirus|protect|firewall|access_control|block|isolation|doh|dot_"),
+    ("VPN", r"vpn|wireguard|openvpn|pptp"),
+    ("Firmware, reboot, system", r"fw_|firmware|reboot|reset|led|time|log|upgrade|backup|restore|system"),
+    ("Wi-Fi", r"wireless|wifi|wlan|beamform|11r|band|mlo|wps|guest|channel|ssid|optimiz"),
+    ("Mesh units", r"device|mesh|topology|nickname|location|signal|qs_|onboard"),
+    ("Connected clients, QoS", r"client|qos|speed|traffic|dpi"),
+    ("Network settings", r"ip|wan|lan|dhcp|dns|port|nat|upnp|route|internet|vlan|iptv|mac_|sip|bridge|operation_mode|network"),
+    ("Smart home (IoT)", r"iot|scene|task|space|camera|sensor|matter|automation"),
+    ("USB, storage, cellular", r"usb|sim|sms|lte|3g|5g|storage|disk"),
+    ("Account, messages", r"account|manager|message|notif|token|bind|policy|permission|report|cloud"),
+]
+VERBS = {"get": "Show", "set": "Change", "add": "Add", "remove": "Remove", "delete": "Delete",
+         "modify": "Edit", "start": "Start", "stop": "Stop", "scan": "Scan", "update": "Update"}
+DOCS = {op.code: op.description for op in READ.values()}
+DOCS.update({op["opcode"]: op["doc"] for op in WRITE.values()})
+
+
+def group_of(name):
+    for title, pattern in GROUPS:
+        if re.search(pattern, name):
+            return title
+    return "Other"
+
+
+def describe(name, number):
+    if number in DOCS:
+        return DOCS[number]
+    words = name.removeprefix("mer_").split("_")
+    verb = VERBS.get(words[-1])
+    if verb:
+        words = words[:-1]
+    text = " ".join([verb] + words if verb else words)
+    text = text[:1].upper() + text[1:]
+    return text + (" (Mercusys variant)" if name.startswith("mer_") else "")
+
+
+def format_line(name, number):
+    return f"  {'read ' if is_read(name) else 'WRITE'}  {name:<48} {describe(name, number)}"
+
+
+def print_commands(commands, text=""):
+    text = text.lower()
+    found = {}
+    for name in sorted(commands):
+        title = group_of(name)
+        if text in f"{name} {describe(name, commands[name])} {title}".lower():
+            found.setdefault(title, []).append(name)
+    for title in [g[0] for g in GROUPS] + ["Other"]:
+        if title in found:
+            print(f"\n== {title} ({len(found[title])}) ==")
+            for name in found[title]:
+                print(format_line(name, commands[name]))
+    total = sum(map(len, found.values()))
+    print(f"\n{total} of {len(commands)} commands" + (f" match {text!r}" if text else ""))
+
+
+def print_command(name, number):
+    print(f"{name}  (0x{number:04x}, {group_of(name)})")
+    print(describe(name, number))
+    print("Reads only." if is_read(name) else "WRITE: changes the router, asks for confirmation.")
+    for spec in WRITE.values():
+        if spec["opcode"] == number:
+            params = json.dumps(spec["params"], default=lambda kind: kind.__name__)
+            print(f"Params (from TP-Link Deco, not verified on Halo): {params}")
+
+
+def print_help(commands):
+    print("""halo-cli: control a Mercusys Halo mesh from the terminal.
+
+START HERE
+  halo-cli login              Enter your Mercusys account, check it works, save it
+  halo-cli check              Test that the saved login still works
+  halo-cli dump               Try every read, save the answers to ./halo-dump.json
+  halo-cli logout             Delete the saved login
+  halo-cli update             Install the latest version
+  halo-cli version            Show the installed version
+
+FIND COMMANDS
+  halo-cli help               This page with every command
+  halo-cli help wifi          Search by word
+  halo-cli help beamforming_set   Details of one command
+
+RUN
+  halo-cli <command>                      read
+  halo-cli <command> '{"enable": true}'   write, asks for confirmation
+  --secrets                               show passwords in output
+
+SHORTCUTS""")
+    for short, target in SHORTCUTS.items():
+        print(f"  halo-cli {short:<18} {describe(target, commands[target])}")
+    print("\nALL COMMANDS (not every router supports every one; `dump` shows what yours answers)")
+    print_commands(commands)
 
 
 def load_commands():
@@ -66,8 +169,10 @@ def save_credentials(path, email, password):
         json.dump({"email": email, "password": password}, file)
 
 
-def connect():
-    if CREDENTIALS.exists():
+def connect(credentials=None):
+    if credentials:
+        email, password = credentials
+    elif CREDENTIALS.exists():
         saved = json.loads(CREDENTIALS.read_text())
         email, password = saved["email"], saved["password"]
     else:
@@ -136,50 +241,81 @@ def selftest(commands):
         save_credentials(path, "a@b.c", "y")
         assert path.stat().st_mode & 0o777 == 0o600
         assert json.loads(path.read_text())["password"] == "y"
+    assert group_of("beamforming_set") == "Wi-Fi"
+    assert describe("foo_bar_get", 0) == "Show foo bar"
+    assert all(describe(name, number) for name, number in commands.items())
     print(f"ok, {len(commands)} commands")
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        prog="halo-cli",
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="shortcuts: " + ", ".join(SHORTCUTS)
-        + "\nexamples:\n  halo-cli list reboot\n  halo-cli dump\n  halo-cli clients"
-        + "\n  halo-cli beamforming_set '{\"enable\": true}'",
-    )
-    parser.add_argument("command", help="login | logout | list | dump | selftest | shortcut | command name")
-    parser.add_argument("argument", nargs="?", help="JSON params, or filter text for list")
-    parser.add_argument("--secrets", action="store_true", help="show passwords in output")
-    args = parser.parse_args()
-    commands = load_commands()
+def update():
+    """Re-run the installer, replacing this install with the latest release."""
+    if not getattr(sys, "frozen", False):
+        sys.exit("Running from source: update with `git pull`.")
+    env = dict(os.environ)
+    env.pop("LD_LIBRARY_PATH", None)  # PyInstaller's bundled libs break system curl
+    script = subprocess.run(["curl", "-fsSL", INSTALLER], env=env, capture_output=True)
+    if script.returncode or subprocess.run(["sh"], input=script.stdout, env=env).returncode:
+        sys.exit("Update failed.")
 
+
+def dispatch(args, commands):
+    if args.version or args.command == "version":
+        return print(f"halo-cli {VERSION}")
+    if args.help or args.command in (None, "help", "list"):
+        word = args.argument or ""
+        if word in commands or word in SHORTCUTS:
+            name = SHORTCUTS.get(word, word)
+            return print_command(name, commands[name])
+        return print_commands(commands, word) if word else print_help(commands)
     if args.command == "login":
-        save_credentials(CREDENTIALS, *ask_credentials())
-        print(f"saved {CREDENTIALS}")
+        credentials = ask_credentials()
+        connect(credentials)().close()  # raises on a bad login, so nothing wrong gets saved
+        save_credentials(CREDENTIALS, *credentials)
+        print(f"Login OK. Saved to {CREDENTIALS}")
+        return
+    if args.command == "check":
+        connect()().close()
+        print(f"Login OK: connected to {HOST}")
         return
     if args.command == "logout":
         CREDENTIALS.unlink(missing_ok=True)
         print(f"deleted {CREDENTIALS}")
         return
+    if args.command == "update":
+        return update()
     if args.command == "selftest":
         return selftest(commands)
-    if args.command == "list":
-        for name in sorted(commands):
-            if (args.argument or "").lower() in name:
-                print(f"0x{commands[name]:04x}  {'read ' if is_read(name) else 'WRITE'}  {name}")
-        return
     if args.command == "dump":
         return dump(commands)
 
     name = SHORTCUTS.get(args.command, args.command)
     if name not in commands:
-        sys.exit(f"unknown command {name!r}, try: halo-cli list {name.split('_')[0]}")
+        sys.exit(f"unknown command {name!r}, try: halo-cli help {name.split('_')[0]}")
     try:
         params = json.loads(args.argument) if args.argument else None
     except json.JSONDecodeError as error:
         sys.exit(f"params are not valid JSON: {error}")
     run(name, commands[name], params, args.secrets)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="halo-cli", add_help=False)
+    parser.add_argument("command", nargs="?")
+    parser.add_argument("argument", nargs="?")
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--secrets", action="store_true")
+    parser.add_argument("-v", "--version", action="store_true")
+    args = parser.parse_args()
+    try:
+        dispatch(args, load_commands())
+    except paramiko.AuthenticationException:
+        sys.exit("Login FAILED: the router rejected this email/password.\n"
+                 "Use the Mercusys account from the phone app. Do not retry many times.\n"
+                 "To replace a saved login: halo-cli login")
+    except (OSError, paramiko.SSHException) as error:
+        sys.exit(f"Cannot talk to the router at {HOST}:20001: {error}")
+    except DecoError as error:
+        sys.exit(f"Router error: {error}")
 
 
 if __name__ == "__main__":

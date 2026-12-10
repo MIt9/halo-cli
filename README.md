@@ -17,9 +17,13 @@ curl -fsSL https://raw.githubusercontent.com/MIt9/halo-cli/main/install.sh | sh
 Sign in with your **Mercusys account** (not the web admin password).
 
 ```sh
-halo-cli login            # save credentials; `halo-cli logout` deletes them
+halo-cli login            # check and save credentials; `halo-cli logout` deletes them
+halo-cli check            # does the saved login still work?
+halo-cli help             # every command with a description
+halo-cli update           # install the latest release
+halo-cli version          # installed version
 halo-cli dump             # try every read, save the answers to ./halo-dump.json
-halo-cli list reboot      # search the 513 commands
+halo-cli help reboot      # search the 513 commands
 halo-cli clients          # also: devices, wifi, internet, reservations
 halo-cli beamforming_set '{"enable": true}'    # writes ask for confirmation
 ```
