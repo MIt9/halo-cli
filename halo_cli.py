@@ -19,7 +19,7 @@ import paramiko
 from pydeco import DecoError, DecoTransport
 from pydeco.opcodes import READ, WRITE
 
-VERSION = "0.2.0"  # must match the release tag, CI checks it
+VERSION = "0.2.1"  # must match the release tag, CI checks it
 ROOT = pathlib.Path(__file__).parent
 HOST = os.environ.get("HALO_HOST", "192.168.68.1")
 INSTALLER = "https://raw.githubusercontent.com/MIt9/halo-cli/main/install.sh"
@@ -241,6 +241,7 @@ def selftest(commands):
         save_credentials(path, "a@b.c", "y")
         assert path.stat().st_mode & 0o777 == 0o600
         assert json.loads(path.read_text())["password"] == "y"
+    assert "ssh-rsa" in paramiko.Transport._preferred_keys, "router needs ssh-rsa: install paramiko<5"
     assert group_of("beamforming_set") == "Wi-Fi"
     assert describe("foo_bar_get", 0) == "Show foo bar"
     assert all(describe(name, number) for name, number in commands.items())
