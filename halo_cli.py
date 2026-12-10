@@ -6,6 +6,7 @@ Login is the Mercusys account (email + password), typed locally.
 `login` saves it to ~/.config/halo-cli.json (plain text), `logout` deletes it.
 """
 import argparse
+import base64
 import getpass
 import json
 import os
@@ -19,7 +20,7 @@ import paramiko
 from pydeco import DecoError, DecoTransport
 from pydeco.opcodes import READ, WRITE
 
-VERSION = "0.2.1"  # must match the release tag, CI checks it
+VERSION = "0.2.2"  # must match the release tag, CI checks it
 ROOT = pathlib.Path(__file__).parent
 HOST = os.environ.get("HALO_HOST", "192.168.68.1")
 INSTALLER = "https://raw.githubusercontent.com/MIt9/halo-cli/main/install.sh"
@@ -33,7 +34,6 @@ SHORTCUTS = {
     "reservations": "ip_reservation_list_get",
     "beamforming": "beamforming_get",
     "bandwidth": "bandwidth_get",
-    "reboot-schedule": "reboot_schedule_get",
 }
 
 
@@ -57,6 +57,32 @@ DOCS = {op.code: op.description for op in READ.values()}
 DOCS.update({op["opcode"]: op["doc"] for op in WRITE.values()})
 
 
+# pydeco's text is wrong or Deco-specific for these.
+OVERRIDES = {
+    "device_list_get": "Mesh units",
+    "wireless_get": "Wi-Fi settings per band: SSID, channel, guest network",
+    "wireless_set": "Change Wi-Fi settings (main and guest network)",
+    "speedtest_start": "Start an internet speed test",
+    "speedtest_server_list_get": "Speed test servers",
+}
+# The router sends these fields base64-encoded.
+NAME_KEYS = ("name", "ssid", "custom_nickname", "owner_name")
+
+
+def decode_names(value, key=""):
+    if isinstance(value, dict):
+        return {k: decode_names(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [decode_names(v, key) for v in value]
+    if key in NAME_KEYS and isinstance(value, str):
+        try:
+            text = base64.b64decode(value, validate=True).decode()
+        except ValueError:  # not base64 or not text
+            return value
+        return text if text.isprintable() else value
+    return value
+
+
 def group_of(name):
     for title, pattern in GROUPS:
         if re.search(pattern, name):
@@ -65,6 +91,8 @@ def group_of(name):
 
 
 def describe(name, number):
+    if name in OVERRIDES:
+        return OVERRIDES[name]
     if number in DOCS:
         return DOCS[number]
     words = name.removeprefix("mer_").split("_")
@@ -85,7 +113,8 @@ def print_commands(commands, text=""):
     found = {}
     for name in sorted(commands):
         title = group_of(name)
-        if text in f"{name} {describe(name, commands[name])} {title}".lower():
+        haystack = f"{name} {describe(name, commands[name])} {title}".lower().replace("-", "")
+        if text.replace("-", "") in haystack:
             found.setdefault(title, []).append(name)
     for title in [g[0] for g in GROUPS] + ["Other"]:
         if title in found:
@@ -101,7 +130,7 @@ def print_command(name, number):
     print(describe(name, number))
     print("Reads only." if is_read(name) else "WRITE: changes the router, asks for confirmation.")
     for spec in WRITE.values():
-        if spec["opcode"] == number:
+        if spec["opcode"] == number and name != "speedtest_start":  # pydeco mislabels it
             params = json.dumps(spec["params"], default=lambda kind: kind.__name__)
             print(f"Params (from TP-Link Deco, not verified on Halo): {params}")
 
@@ -126,6 +155,7 @@ RUN
   halo-cli <command>                      read
   halo-cli <command> '{"enable": true}'   write, asks for confirmation
   --secrets                               show passwords in output
+  --raw                                   keep names base64-encoded, as the router sends them
 
 SHORTCUTS""")
     for short, target in SHORTCUTS.items():
@@ -215,7 +245,7 @@ def dump(commands):
         print(f"{ok} of {len(reads)} reads answered, saved {out}")
 
 
-def run(name, number, params, show_secrets):
+def run(name, number, params, show_secrets, raw):
     if not is_read(name):
         print(f"WRITE: {name} (0x{number:04x}) changes the router.")
         print("params:", json.dumps(params, ensure_ascii=False))
@@ -226,7 +256,11 @@ def run(name, number, params, show_secrets):
         answer = session.call(number, params)
     finally:
         session.close()
-    print(json.dumps(answer if show_secrets else redact(answer), indent=2, ensure_ascii=False))
+    if not show_secrets:
+        answer = redact(answer)
+    if not raw:
+        answer = decode_names(answer)
+    print(json.dumps(answer, indent=2, ensure_ascii=False))
 
 
 def selftest(commands):
@@ -244,6 +278,8 @@ def selftest(commands):
     assert "ssh-rsa" in paramiko.Transport._preferred_keys, "router needs ssh-rsa: install paramiko<5"
     assert group_of("beamforming_set") == "Wi-Fi"
     assert describe("foo_bar_get", 0) == "Show foo bar"
+    assert decode_names({"a": [{"ssid": "SG9tZQ==", "ip": "SG9tZQ=="}]}) == {"a": [{"ssid": "Home", "ip": "SG9tZQ=="}]}
+    assert decode_names({"name": "My PC"}) == {"name": "My PC"}
     assert all(describe(name, number) for name, number in commands.items())
     print(f"ok, {len(commands)} commands")
 
@@ -264,9 +300,8 @@ def dispatch(args, commands):
         return print(f"halo-cli {VERSION}")
     if args.help or args.command in (None, "help", "list"):
         word = args.argument or ""
-        if word in commands or word in SHORTCUTS:
-            name = SHORTCUTS.get(word, word)
-            return print_command(name, commands[name])
+        if word in commands:
+            return print_command(word, commands[word])
         return print_commands(commands, word) if word else print_help(commands)
     if args.command == "login":
         credentials = ask_credentials()
@@ -296,7 +331,7 @@ def dispatch(args, commands):
         params = json.loads(args.argument) if args.argument else None
     except json.JSONDecodeError as error:
         sys.exit(f"params are not valid JSON: {error}")
-    run(name, commands[name], params, args.secrets)
+    run(name, commands[name], params, args.secrets, args.raw)
 
 
 def main():
@@ -305,6 +340,7 @@ def main():
     parser.add_argument("argument", nargs="?")
     parser.add_argument("-h", "--help", action="store_true")
     parser.add_argument("--secrets", action="store_true")
+    parser.add_argument("--raw", action="store_true")
     parser.add_argument("-v", "--version", action="store_true")
     args = parser.parse_args()
     try:

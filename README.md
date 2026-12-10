@@ -2,7 +2,7 @@
 
 Unofficial command-line client for Mercusys Halo mesh Wi-Fi. It talks to the router on your local network using the same protocol as the Mercusys mobile app (TMP over SSH, port 20001).
 
-> **Status: experimental.** The command table was extracted from the Mercusys app 2.4.931. The tool has not yet been verified against a real router. Writes can break your network. Not affiliated with Mercusys or TP-Link.
+> **Status: experimental.** The command table was extracted from the Mercusys app 2.4.931. Login and reads work on a Halo H80X (firmware 1.1.3), where 57 of 200 reads answer. Writes are not verified and can break your network. Not affiliated with Mercusys or TP-Link.
 
 ## Install
 
