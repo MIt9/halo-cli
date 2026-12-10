@@ -10,17 +10,21 @@ lib="$HOME/.local/share/halo-cli"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-if ! curl -fsSL -o "$tmp/$asset" "https://github.com/$repo/releases/latest/download/$asset"; then
+echo "Downloading $asset..."
+if ! curl -fL --progress-bar -o "$tmp/$asset" "https://github.com/$repo/releases/latest/download/$asset"; then
   echo "Could not download $asset. See https://github.com/$repo/releases" >&2
   exit 1
 fi
+echo "Unpacking..."
 tar -xzf "$tmp/$asset" -C "$tmp"
 
 mkdir -p "$bin" "$(dirname "$lib")"
 rm -rf "$lib"
 mv "$tmp/halo-cli" "$lib"
 ln -sf "$lib/halo-cli" "$bin/halo-cli"
-echo "Installed $("$bin/halo-cli" version) at $bin/halo-cli"
+echo "First start, macOS checks the new files, this can take a while..."
+version=$("$bin/halo-cli" version)
+echo "Installed $version at $bin/halo-cli"
 
 case ":$PATH:" in
   *":$bin:"*) ;;
